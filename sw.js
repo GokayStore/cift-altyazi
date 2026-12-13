@@ -1,4 +1,4 @@
-const CACHE = 'cift-altyazi-v10';
+const CACHE = 'cift-altyazi-v11';
 const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

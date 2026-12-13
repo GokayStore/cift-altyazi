@@ -1247,18 +1247,19 @@ if (typeof window !== 'undefined') (function () {
     }
   }
   const gq = encodeURIComponent;
-  async function gFolder(token) {
-    const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files?fields=files(id)&q=' + gq("mimeType='application/vnd.google-apps.folder' and name='" + GFOLDER + "' and trashed=false"));
+  async function gFolders(token) {
+    const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files?orderBy=createdTime&fields=files(id,createdTime)&q=' + gq("mimeType='application/vnd.google-apps.folder' and name='" + GFOLDER + "' and trashed=false"));
     const j = await r.json();
-    if (j.files && j.files[0]) return j.files[0].id;
+    if (j.files && j.files.length) return j.files.map(f => f.id);
     const c = await gFetch(token, 'https://www.googleapis.com/drive/v3/files?fields=id', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: GFOLDER, mimeType: 'application/vnd.google-apps.folder' }) });
-    return (await c.json()).id;
+    return [(await c.json()).id];
   }
-  async function gList(token, folderId) {
+  async function gList(token, folderIds) {
     const out = []; let page = '';
+    const parents = folderIds.map(id => "'" + id + "' in parents").join(' or ');
     do {
-      const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files?pageSize=200&fields=' + gq('nextPageToken,files(id,name,size,mimeType)') +
-        '&q=' + gq("'" + folderId + "' in parents and trashed=false") + (page ? '&pageToken=' + gq(page) : ''));
+      const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files?pageSize=200&orderBy=createdTime&fields=' + gq('nextPageToken,files(id,name,size,mimeType,createdTime)') +
+        '&q=' + gq('(' + parents + ') and trashed=false') + (page ? '&pageToken=' + gq(page) : ''));
       const j = await r.json(); out.push(...(j.files || [])); page = j.nextPageToken || '';
     } while (page);
     return out;
@@ -1343,30 +1344,32 @@ if (typeof window !== 'undefined') (function () {
     if (syncing) return;
     if (!settings.gClient) { openSettings('Önce Google Drive istemci kimliğini gir.'); return; }
     syncing = true; $('btnSync').disabled = true;
+    const rep = { account: '?', folders: 0, files: [], metas: [], addV: 0, addW: 0, uploaded: 0, failed: '', steps: [] };
     try {
       setSync('Google\'a bağlanılıyor…');
       const token = await gAuth();
+      try { const ab = await (await gFetch(token, 'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)')).json(); rep.account = (ab.user && ab.user.emailAddress) || '?'; } catch (_) { /* önemli değil */ }
       setSync('Drive klasörü kontrol ediliyor…');
-      const folderId = await gFolder(token);
-      let files = await gList(token, folderId);
-      const metaFile = files.find(f => f.name === GMETA);
-      let added = '';
-      if (metaFile) {
+      const folderIds = await gFolders(token); rep.folders = folderIds.length;
+      const folderId = folderIds[0];
+      let files = await gList(token, folderIds);
+      const metaFiles = files.filter(f => f.name === GMETA);
+      for (const mfile of metaFiles) {
         setSync('Drive\'daki liste okunuyor…');
-        const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files/' + metaFile.id + '?alt=media');
+        const r = await gFetch(token, 'https://www.googleapis.com/drive/v3/files/' + mfile.id + '?alt=media');
         let j = null; try { j = JSON.parse(await r.text()); } catch (_) { /* bozuk */ }
-        if (validBackup(j)) { const m = await mergeBackup(j); added = m.addV ? m.addV + ' yeni video listeye eklendi. ' : ''; }
+        if (validBackup(j)) {
+          const m = await mergeBackup(j); rep.addV += m.addV; rep.addW += m.addW;
+          rep.metas.push({ videos: j.videos.length, words: j.words.length, ok: true });
+        } else rep.metas.push({ ok: false });
       }
       await refresh(); await loadWords();
-      // Drive'daki dosyalarla eşleştir
       for (const rec of videos) {
         const f = files.find(x => x.name !== GMETA && x.name === rec.name && Number(x.size) === rec.size);
         if (f && (rec.driveId !== f.id || !rec.mime)) await patchRec(rec.id, c => { c.driveId = f.id; c.mime = f.mimeType || c.mime; });
       }
       await refresh();
-      // bu cihazda olup Drive'da olmayanlar
       const ups = videos.filter(r => r.hasFile && !r.driveId);
-      let uploaded = 0, failed = '';
       if (ups.length && await confirmUploads(ups)) {
         for (const rec of ups) {
           const file = await DB.getFile(rec.id).catch(() => null);
@@ -1375,20 +1378,48 @@ if (typeof window !== 'undefined') (function () {
           jobs.set(rec.id, { ctl, text: 'Drive\'a yükleniyor… %0', frac: 0 }); renderList();
           try {
             const id = await gUpload(token, folderId, rec, file, f => { const j = jobs.get(rec.id); if (j) { j.frac = f; j.text = 'Drive\'a yükleniyor… %' + Math.round(f * 100); renderList(); } }, ctl.signal);
-            await patchRec(rec.id, c => { c.driveId = id; c.mime = file.type || 'video/mp4'; }); uploaded++;
-          } catch (e) { if (e.name === 'AbortError') { failed = 'Yükleme durduruldu. '; break; } failed = 'Yükleme yarıda kaldı: ' + explain(e) + ' '; break; }
+            await patchRec(rec.id, c => { c.driveId = id; c.mime = file.type || 'video/mp4'; }); rep.uploaded++;
+          } catch (e) { rep.failed = e.name === 'AbortError' ? 'Yükleme durduruldu.' : 'Yükleme yarıda kaldı: ' + explain(e); break; }
           finally { jobs.delete(rec.id); renderList(); }
         }
         await refresh();
       }
       setSync('Liste Drive\'a yazılıyor…');
-      files = metaFile ? files : await gList(token, folderId);
-      const mf = metaFile || files.find(f => f.name === GMETA);
-      await gPutMeta(token, folderId, mf && mf.id, JSON.stringify(await buildBackup()));
-      const away = videos.filter(r => !r.hasFile && r.driveId).length;
-      toast(`${failed}Eşitlendi. ${added}${uploaded ? uploaded + ' video Drive\'a yüklendi. ' : ''}${away ? away + ' video bu cihazda yok, "Cihaza indir"e bas.' : ''}`.trim());
-    } catch (e) { toast('Eşitlenemedi: ' + explain(e)); }
+      const target = metaFiles[0];
+      const text = JSON.stringify(await buildBackup());
+      await gPutMeta(token, folderId, target && target.id, text);
+      rep.wrote = { videos: videos.length };
+      files = await gList(token, folderIds); rep.files = files;
+    } catch (e) { rep.error = explain(e); }
     finally { syncing = false; $('btnSync').disabled = false; setSync(''); await refresh(); }
+    showSyncReport(rep);
+  }
+
+  function syncReportText(rep) {
+    const L = [];
+    L.push('Google hesabı: ' + rep.account);
+    L.push('Drive\'da "' + GFOLDER + '" klasörü: ' + rep.folders + ' tane');
+    const vids = rep.files.filter(f => f.name !== GMETA);
+    L.push('Klasördeki video dosyası: ' + vids.length + (vids.length ? ' (' + vids.slice(0, 6).map(f => f.name + ' ' + fmtSize(Number(f.size) || 0)).join(', ') + (vids.length > 6 ? ', …' : '') + ')' : ''));
+    const nMeta = rep.files.filter(f => f.name === GMETA).length;
+    L.push('Liste dosyası (şu an Drive\'da): ' + nMeta + ' tane' + (rep.metas.length ? '; bu eşitlemede okunan: ' + rep.metas.map(m => m.ok ? m.videos + ' video, ' + m.words + ' kelime' : 'okunamadı').join(' | ') : '; bu eşitlemede ilk kez yazıldı'));
+    L.push('Bu cihazda: ' + videos.length + ' video, ' + videos.filter(r => r.driveId).length + ' tanesi Drive\'da, ' + videos.filter(r => !r.hasFile && r.driveId).length + ' tanesi sadece Drive\'da');
+    L.push('Bu eşitlemede listeye eklenen: ' + rep.addV + ' video, ' + rep.addW + ' kelime' + (rep.uploaded ? '; Drive\'a yüklenen: ' + rep.uploaded : ''));
+    if (rep.failed) L.push(rep.failed);
+    L.push('Sürüm: ' + ((document.querySelector('.top h1 small') || {}).textContent || '?'));
+    return L.join('\n');
+  }
+  function showSyncReport(rep) {
+    const away = videos.filter(r => !r.hasFile && r.driveId).length;
+    const head = rep.error ? '<h2>Eşitlenemedi</h2><p class="state err">' + esc(rep.error) + '</p>'
+      : '<h2>Eşitlendi</h2>' + (away ? '<p>' + away + ' video bu cihazda yok. Listede "Cihaza indir"e bas.</p>' : '<p>Her şey güncel.</p>');
+    openSheet(head + '<p class="hint" style="white-space:pre-line">' + esc(syncReportText(rep)) + '</p>' +
+      '<div class="row"><button id="rpCopy" class="ghost">Raporu kopyala</button><button id="rpOk" class="primary">Tamam</button></div>', b => {
+      b.querySelector('#rpOk').onclick = closeSheet;
+      b.querySelector('#rpCopy').onclick = async () => {
+        try { await navigator.clipboard.writeText((rep.error ? 'HATA: ' + rep.error + '\n' : '') + syncReportText(rep)); toast('Kopyalandı.'); } catch (_) { toast('Kopyalanamadı. Ekran görüntüsü al.'); }
+      };
+    });
   }
 
   async function driveDownload(rec, thenPlay) {
