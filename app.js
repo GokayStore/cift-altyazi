@@ -586,15 +586,30 @@ if (typeof window !== 'undefined') (function () {
     });
   }
 
+  /* Videonun süresini okur. Sonuç: {d: süre (saniye) ya da NaN, why: neden açılamadığı} */
   function probeDuration(file) {
     return new Promise(res => {
       const v = document.createElement('video'), u = URL.createObjectURL(file);
-      let done = false;
-      const fin = d => { if (done) return; done = true; URL.revokeObjectURL(u); res(d); };
+      let done = false, seeking = false;
+      const fin = (d, why) => { if (done) return; done = true; URL.revokeObjectURL(u); res({ d, why: why || '' }); };
       v.preload = 'metadata'; v.muted = true;
-      v.onloadedmetadata = () => fin(v.duration);
-      v.onerror = () => fin(NaN);
-      setTimeout(() => fin(NaN), 10000);
+      v.onloadedmetadata = () => {
+        if (isFinite(v.duration) && v.duration > 0) return fin(v.duration);
+        /* bazı parçalı mp4 / HLS'ten birleştirilmiş dosyalarda süre başta bilinmez: sona sarınca ortaya çıkar */
+        if (v.videoWidth > 0 && !seeking) {
+          seeking = true;
+          v.ondurationchange = () => { if (isFinite(v.duration) && v.duration > 0) fin(v.duration); };
+          try { v.currentTime = 1e7; } catch (_) {}
+          setTimeout(() => fin(NaN, 'Dosya açılıyor ama süresi okunamıyor (bozuk ya da yarım inmiş olabilir).'), 4000);
+        } else if (!(v.videoWidth > 0)) {
+          fin(NaN, 'Dosyada görüntü yok (sadece ses ya da bozuk).');
+        }
+      };
+      v.onerror = () => {
+        const c = v.error && v.error.code;
+        fin(NaN, c === 4 ? 'Tarayıcı bu video biçimini (codec) desteklemiyor.' : c === 3 ? 'Video çözülemedi, dosya bozuk olabilir.' : c === 2 ? 'Dosya okunurken ağ/okuma hatası oldu.' : 'Dosya açılamadı.');
+      };
+      setTimeout(() => fin(NaN, 'Dosya 10 saniyede açılamadı.'), 10000);
       v.src = u;
     });
   }
@@ -619,8 +634,17 @@ if (typeof window !== 'undefined') (function () {
       }
       toast('Bu video zaten ekli.'); return openPlayer(existing.id);
     }
-    const dur = await probeDuration(file);
-    if (!isFinite(dur) || dur <= 0) { toast('Bu dosya Safari\'de açılamıyor. Videoyu MP4 (H.264) olarak indir.'); return; }
+    const probe = await probeDuration(file), dur = probe.d;
+    if (!isFinite(dur) || dur <= 0) {
+      const mb = (file.size / 1048576).toFixed(1).replace('.', ',');
+      openSheet(`<h2>Video açılamadı</h2>
+        <p class="meta">${esc(probe.why || 'Tarayıcı bu dosyayı video olarak açamadı.')}</p>
+        <p class="fname">${esc(file.name)}</p>
+        <p class="meta">Boyut: ${mb} MB · Tür: ${esc(file.type || 'bilinmiyor')}</p>
+        <p class="meta">Çözüm: videoyu H.264 (avc) MP4 olarak indir. HEVC/H.265, .mkv ya da .ts dosyaları açılmayabilir. Dosya çok küçükse indirme yarım kalmıştır.</p>
+        <div class="row"><button id="vNo" class="primary">Tamam</button></div>`, b => { b.querySelector('#vNo').onclick = closeSheet; });
+      return;
+    }
     openSheet(`
       <h2>Altyazıyı ekle</h2>
       <p class="fname">${esc(file.name)}</p>
