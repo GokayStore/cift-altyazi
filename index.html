@@ -97,11 +97,12 @@ main { max-width: 640px; margin: 0 auto; padding-block: 18px 40px; display: grid
 .pbar, .ctrl, .tlist { min-width: 0; }
 .ovl { display: none; }
 
-.tlist { overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 22px 20px 40px; display: grid; gap: 26px; align-content: start; }
-.cue { display: grid; gap: 5px; cursor: pointer; min-width: 0; }
+.tlist { overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 22px 20px 40px; position: relative; }
+.cue { cursor: pointer; min-width: 0; margin: 0 0 26px; contain: layout style; }
+.cue p { margin: 0; } .cue .tr { margin-top: 5px; }
 .cmeta { display: none; align-items: center; justify-content: space-between; color: var(--p-mute); font-size: 14px; font-variant-numeric: tabular-nums; min-height: 28px; }
 .cue.active .cmeta { display: flex; }
-.cue .de { font-size: var(--sub-size); line-height: 1.3; font-weight: 500; color: var(--p-ink); overflow-wrap: anywhere; text-wrap: pretty; }
+.cue .de { font-size: var(--sub-size); line-height: 1.3; font-weight: 500; color: var(--p-ink); overflow-wrap: anywhere; }
 .cue.active .de { color: var(--p-amber); }
 .cue .tr { font-size: calc(var(--sub-size) * .82); line-height: 1.3; color: var(--p-mute); overflow-wrap: anywhere; min-height: 1em; }
 .heart { width: 44px; height: 44px; margin-right: -10px; display: grid; place-items: center; }
@@ -232,12 +233,13 @@ main { max-width: 640px; margin: 0 auto; padding-block: 18px 40px; display: grid
   .pop { top: calc(60px + env(safe-area-inset-top, 0px)); }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+button, .w, .cue { touch-action: manipulation; }
 </style>
 </head>
 <body>
 <main id="libraryView">
   <header class="top">
-    <h1>Çift Altyazı <small style="font-size:11px;font-weight:400;opacity:.55">v14</small></h1>
+    <h1>Çift Altyazı <small style="font-size:11px;font-weight:400;opacity:.55">v15</small></h1>
     <div class="topbtns">
       <button id="btnWords" class="pill">Defter <b id="dueBadge" hidden>0</b></button>
       <button id="btnSettings" class="icon-btn" aria-label="Ayarlar">

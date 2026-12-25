@@ -644,7 +644,7 @@ if (typeof window !== 'undefined') (function () {
           await translateIdx(rec, idx, ctl.signal);
           done += idx.length;
           const j = jobs.get(rec.id);
-          if (j) { j.text = `Türkçeye çevriliyor (${Math.min(done, total)}/${total})…`; j.frac = done / total; renderList(); }
+          if (j) showProgress(rec.id, done / total, `Türkçeye çevriliyor (${Math.min(done, total)}/${total})…`);
           await DB.put(rec);
         } catch (e) { failure = failure || e; }
       }
@@ -665,6 +665,15 @@ if (typeof window !== 'undefined') (function () {
     renderList();
   }
 
+  /* Yalnızca ilgili kartın çubuğunu günceller; liste yeniden çizilmediği için dokunuşlar kaybolmaz. */
+  function showProgress(id, frac, text) {
+    const j = jobs.get(id); if (!j) return;
+    j.frac = frac; j.text = text;
+    const btn = [...$('list').querySelectorAll('[data-act=cancel]')].find(x => x.dataset.id === id), card = btn && btn.closest('.card');
+    if (!card) { renderList(); return; }
+    card.querySelector('.bar i').style.width = Math.round(frac * 100) + '%';
+    card.querySelector('.bar + .state').textContent = text;
+  }
   function renderList() {
     $('emptyHint').hidden = videos.length > 0;
     $('list').innerHTML = videos.map(rec => {
@@ -973,7 +982,10 @@ if (typeof window !== 'undefined') (function () {
     let std = null;
     try { std = await defragMp4(blob); } catch (e) { console.warn('standart mp4 yapılamadı', e); }
     if (!std) return blob;
-    try { await DB.putFile(id, std); return (await DB.getFile(id)) || std; } catch (_) { return std; }
+    openSheet('<h2>Video hazırlanıyor</h2><p class="meta">Bu video bir kez düzenlenip kaydediliyor. Büyük videoda bir iki dakika sürebilir, uygulamayı kapatma. Sonraki açılışlarda beklemezsin.</p>', null, false);
+    await new Promise(r => setTimeout(r, 60));
+    try { await DB.putFile(id, std); return (await DB.getFile(id)) || std; } catch (_) { toast('Telefonda yer az, video kaydedilemedi.'); return std; }
+    finally { closeSheet(); }
   }
   async function getBlob(rec) {
     const blob = await DB.getFile(rec.id).catch(() => null);
@@ -990,13 +1002,30 @@ if (typeof window !== 'undefined') (function () {
   const vid = () => $('vid');
 
   const deHtml = text => tokenizeDe(text).map(p => p.w ? '<span class="w">' + esc(p.t) + '</span>' : esc(p.t)).join('');
+  /* Uzun videolarda binlerce cümle var. Listeye sade metin konur; kelime düğmeleri ve kalp
+     yalnızca ekranda görünen cümlelere eklenir, ekrandan çıkınca kaldırılır. */
+  let cueWatch = null;
+  function fillCue(el) {
+    if (!P.rec || el.dataset.full) return;
+    const i = Number(el.dataset.i), c = P.rec.cues[i]; if (!c) return;
+    el.dataset.full = '1';
+    el.insertAdjacentHTML('afterbegin', `<div class="cmeta"><span class="ts">${fmtHMS(c.s)}</span><button class="heart" data-heart="${i}" aria-label="Cümleyi kaydet"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.5 8 3.6 5 6.7 5c2 0 3.4 1 5.3 3 1.9-2 3.3-3 5.3-3 3.1 0 5.2 3 4 6.3-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg></button></div>`);
+    el.querySelector('.de').innerHTML = deHtml(c.de);
+  }
+  function emptyCue(el) {
+    if (!P.rec || !el.dataset.full || el.classList.contains('active')) return;
+    const c = P.rec.cues[Number(el.dataset.i)]; if (!c) return;
+    delete el.dataset.full;
+    const m = el.querySelector('.cmeta'); if (m) m.remove();
+    el.querySelector('.de').textContent = c.de;
+  }
   function buildList() {
-    const rec = P.rec;
-    $('tlist').innerHTML = rec.cues.map((c, i) => `
-      <div class="cue${rec.fav && rec.fav[i] ? ' fav' : ''}" data-i="${i}">
-        <div class="cmeta"><span class="ts">${fmtHMS(c.s)}</span><button class="heart" data-heart="${i}" aria-label="Cümleyi kaydet"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.5 8 3.6 5 6.7 5c2 0 3.4 1 5.3 3 1.9-2 3.3-3 5.3-3 3.1 0 5.2 3 4 6.3-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg></button></div>
-        <p class="de">${deHtml(c.de)}</p><p class="tr">${esc(c.tr || '')}</p>
-      </div>`).join('');
+    const rec = P.rec, list = $('tlist');
+    if (cueWatch) { cueWatch.disconnect(); cueWatch = null; }
+    list.innerHTML = rec.cues.map((c, i) => `<div class="cue${rec.fav && rec.fav[i] ? ' fav' : ''}" data-i="${i}"><p class="de">${esc(c.de)}</p><p class="tr">${esc(c.tr || '')}</p></div>`).join('');
+    if (!('IntersectionObserver' in window)) { [...list.children].forEach(fillCue); return; }
+    cueWatch = new IntersectionObserver(es => es.forEach(e => (e.isIntersecting ? fillCue : emptyCue)(e.target)), { root: list, rootMargin: '200px 0px' });
+    [...list.children].forEach(el => cueWatch.observe(el));
   }
   function trText(i) { const c = P.rec.cues[i]; return c.tr || (TR.pending.has(i) ? '…' : ''); }
   function setCueText(i) {
@@ -1006,7 +1035,17 @@ if (typeof window !== 'undefined') (function () {
     if (i === P.idx) $('ovTr').textContent = trText(i);
   }
 
+  let opening = false;
   async function openPlayer(id, opts) {
+    if (opening) return;
+    opening = true;
+    const btn = [...$('list').querySelectorAll('[data-act=play]')].find(x => x.dataset.id === id);
+    if (btn) { btn.textContent = 'Açılıyor…'; await new Promise(r => setTimeout(r, 0)); }
+    try { await openPlayerNow(id, opts); }
+    catch (e) { toast('Video açılamadı: ' + explain(e)); }
+    finally { opening = false; if (btn) btn.textContent = 'Oynat'; }
+  }
+  async function openPlayerNow(id, opts) {
     opts = opts || {};
     const rec = await DB.get(id);
     if (!rec) return;
@@ -1033,7 +1072,7 @@ if (typeof window !== 'undefined') (function () {
     if (P.pip) { const w = P.pip; restorePip(); try { w.close(); } catch (_) { /* kapalı */ } }
     const v = vid();
     if (P.rec) { P.rec.pos = v.currentTime; P.rec.offset = P.offset; DB.put(P.rec).catch(() => {}); }
-    v.pause(); cancelAnimationFrame(P.raf); releaseWake();
+    v.pause(); clearTimeout(P.raf); releaseWake();
     v.removeAttribute('src'); v.load();
     if (P.url) { URL.revokeObjectURL(P.url); P.url = ''; }
     $('playerView').hidden = true;
@@ -1061,8 +1100,9 @@ if (typeof window !== 'undefined') (function () {
     if (Date.now() < P.userScrollUntil) return;
     const el = $('tlist').children[P.idx]; if (!el) return;
     const list = $('tlist');
-    const top = el.offsetTop - list.offsetTop - 6;
-    try { list.scrollTo({ top, behavior: 'smooth' }); } catch (_) { list.scrollTop = top; }
+    const top = el.offsetTop - 6;
+    const far = Math.abs(top - list.scrollTop) > list.clientHeight * 1.5; /* uzak atlamada kaydırma animasyonu yapma */
+    try { list.scrollTo({ top, behavior: far ? 'auto' : 'smooth' }); } catch (_) { list.scrollTop = top; }
   }
 
   function renderSubs(force) {
@@ -1075,28 +1115,30 @@ if (typeof window !== 'undefined') (function () {
       const old = list.children[P.idx]; if (old) old.classList.remove('active');
       P.idx = i;
       const el = list.children[i];
-      if (el) { el.classList.add('active'); scrollToActive(); }
+      if (el) { fillCue(el); el.classList.add('active'); scrollToActive(); }
       const c = cues[i];
       $('ovDe').innerHTML = c ? deHtml(c.de) : ''; $('ovDe').dataset.i = i;
       $('ovTr').textContent = c ? trText(i) : '';
       $('ovl').classList.remove('revealed');
       ensureTranslated();
     }
-    const c = cues[P.idx];
-    $('ovl').classList.toggle('stale', !c || t > c.e + 0.5);
+    const c = cues[P.idx], stale = !c || t > c.e + 0.5, ov = $('ovl');
+    if (ov.classList.contains('stale') !== stale) ov.classList.toggle('stale', stale);
     if (P.loop >= 0 && cues[P.loop] && t >= cues[P.loop].e) v.currentTime = cues[P.loop].s + P.offset;
   }
 
+  const setText = (id, t) => { const el = $(id); if (el && el.textContent !== t) el.textContent = t; };
   function tick() {
-    const v = vid();
+    clearTimeout(P.raf);
+    if (!P.rec) return;
+    const v = vid(), d = v.duration;
     renderSubs(false);
-    const d = v.duration;
     if (isFinite(d) && d > 0) {
-      $('seek').value = Math.round((v.currentTime / d) * 1000);
-      $('seek').style.setProperty('--p', ((v.currentTime / d) * 100).toFixed(2) + '%');
-      $('tNow').textContent = fmtDur(v.currentTime); $('tAll').textContent = fmtDur(d);
+      const pos = Math.round((v.currentTime / d) * 1000);
+      if (pos !== P.seekPos) { P.seekPos = pos; $('seek').value = pos; $('seek').style.setProperty('--p', (pos / 10).toFixed(1) + '%'); }
+      setText('tNow', fmtDur(v.currentTime)); setText('tAll', fmtDur(d));
     }
-    if (!v.paused) P.raf = requestAnimationFrame(tick);
+    if (!v.paused) P.raf = setTimeout(tick, P.loop >= 0 ? 40 : 120);
   }
 
   async function takeWake() { try { if (navigator.wakeLock) P.wake = await navigator.wakeLock.request('screen'); } catch (_) { /* izin yok */ } }
@@ -1190,7 +1232,11 @@ if (typeof window !== 'undefined') (function () {
       showOpenError({ name: rec.name, size: blob.size, type: blob.type }, sn, 'Kayıtlı video oynatılamadı (hata kodu ' + (code || '?') + ').');
     });
     $('vwrap').addEventListener('click', () => { if ($('playerView').classList.contains('ui') && !v.paused) $('playerView').classList.remove('ui'); else showUI(); });
-    $('bPlay').onclick = () => { v.paused ? v.play() : v.pause(); };
+    $('bPlay').onclick = () => {
+      if (!v.paused) { v.pause(); return; }
+      if (v.readyState < 2) toast('Video yükleniyor…');
+      const r = v.play(); if (r && r.catch) r.catch(e => { if (e.name !== 'AbortError') toast('Oynatılamadı: ' + e.message); });
+    };
     $('bPrev').onclick = () => { seekCue(-1); showUI(); };
     $('bNext').onclick = () => { seekCue(1); showUI(); };
     $('bLoop').onclick = () => {
@@ -1697,7 +1743,7 @@ if (typeof window !== 'undefined') (function () {
           const ctl = new AbortController();
           jobs.set(rec.id, { ctl, text: 'Drive\'a yükleniyor… %0', frac: 0 }); renderList();
           try {
-            const id = await gUpload(token, folderId, rec, file, f => { const j = jobs.get(rec.id); if (j) { j.frac = f; j.text = 'Drive\'a yükleniyor… %' + Math.round(f * 100); renderList(); } }, ctl.signal);
+            const id = await gUpload(token, folderId, rec, file, f => showProgress(rec.id, f, 'Drive\'a yükleniyor… %' + Math.round(f * 100)), ctl.signal);
             await patchRec(rec.id, c => { c.driveId = id; c.mime = file.type || 'video/mp4'; c.size = file.size; }); rep.uploaded++;
           } catch (e) { rep.failed = e.name === 'AbortError' ? 'Yükleme durduruldu.' : 'Yükleme yarıda kaldı: ' + explain(e); break; }
           finally { jobs.delete(rec.id); renderList(); }
@@ -1750,8 +1796,9 @@ if (typeof window !== 'undefined') (function () {
     jobs.set(rec.id, { ctl, text: 'Drive\'dan indiriliyor… %0', frac: 0 }); renderList();
     let ok = false;
     try {
-      const blob = await gDownload(token, rec.driveId, rec.size, rec.mime, f => { const j = jobs.get(rec.id); if (j) { j.frac = f; j.text = 'Drive\'dan indiriliyor… %' + Math.round(f * 100); renderList(); } }, ctl.signal);
+      const blob = await gDownload(token, rec.driveId, rec.size, rec.mime, f => showProgress(rec.id, f, 'Drive\'dan indiriliyor… %' + Math.round(f * 100)), ctl.signal);
       if (blob.size !== rec.size) throw new Error('Dosya eksik indi (' + blob.size + ' / ' + rec.size + ' bayt). Tekrar dene.');
+      showProgress(rec.id, 1, 'Cihaza kaydediliyor… Uygulamayı kapatma.');
       let store = blob; try { store = (await defragMp4(blob)) || blob; } catch (_) { /* olduğu gibi sakla */ }
       await DB.putFile(rec.id, store);
       await patchRec(rec.id, c => { c.hasFile = true; });
