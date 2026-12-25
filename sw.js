@@ -1,5 +1,5 @@
-const CACHE = 'cift-altyazi-v12';
-const ASSETS = ['./', './index.html', './app.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
+const CACHE = 'cift-altyazi-v13';
+const ASSETS = ['./', './index.html', './app.js', './mux-mp4.min.js', './manifest.webmanifest', './icon-180.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));

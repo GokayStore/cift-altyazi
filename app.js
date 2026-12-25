@@ -251,8 +251,71 @@ function validBackup(j) {
   return !!j && j.app === 'cift-altyazi' && Array.isArray(j.videos) && Array.isArray(j.words);
 }
 
+
+/* ---------- Dosya türünü tanıma (ilk ve son baytlardan) ---------- */
+/* MPEG-TS içindeki akış türlerini (PMT) okur: 0x1b H.264, 0x24 HEVC, 0x0f AAC, 0x81 AC-3, 0x87 E-AC-3 ... */
+function tsStreamTypes(buf) {
+  let pmtPid = -1;
+  for (let o = 0; o + 188 <= buf.length; o += 188) {
+    if (buf[o] !== 0x47) break;
+    const pusi = buf[o + 1] & 0x40, pid = ((buf[o + 1] & 0x1f) << 8) | buf[o + 2], afc = (buf[o + 3] >> 4) & 3;
+    let p = o + 4;
+    if (afc & 2) p += 1 + buf[o + 4];
+    if (!(afc & 1) || !pusi || p >= o + 188) continue;
+    p += 1 + buf[p];
+    const tid = buf[p];
+    if (pid === 0 && tid === 0 && pmtPid < 0) {
+      const end = p + 3 + (((buf[p + 1] & 0x0f) << 8) | buf[p + 2]) - 4;
+      for (let q = p + 8; q + 4 <= end && q + 4 <= o + 188; q += 4) {
+        if (((buf[q] << 8) | buf[q + 1]) !== 0) { pmtPid = ((buf[q + 2] & 0x1f) << 8) | buf[q + 3]; break; }
+      }
+    } else if (pmtPid >= 0 && pid === pmtPid && tid === 2) {
+      const types = [], end = Math.min(p + 3 + (((buf[p + 1] & 0x0f) << 8) | buf[p + 2]) - 4, o + 188);
+      for (let q = p + 12 + (((buf[p + 10] & 0x0f) << 8) | buf[p + 11]); q + 5 <= end;) {
+        types.push(buf[q]); q += 5 + (((buf[q + 3] & 0x0f) << 8) | buf[q + 4]);
+      }
+      return types;
+    }
+  }
+  return [];
+}
+/* head: dosyanın ilk ~1 MB'ı, tail: son ~1 MB'ı (Uint8Array). Sonuç: {container, video, audio, remux, note} */
+function sniffBytes(head, tail) {
+  const r = { container: 'unknown', video: [], audio: [], remux: false };
+  const ascii = u => new TextDecoder('latin1').decode(u);
+  const isTs = (b, at) => b.length > at + 564 && b[at] === 0x47 && b[at + 188] === 0x47 && b[at + 376] === 0x47 && b[at + 564] === 0x47;
+  const h = ascii(head.subarray(0, 64));
+  if (isTs(head, 0)) {
+    r.container = 'ts';
+    const t = tsStreamTypes(head), V = { 0x1b: 'H.264', 0x24: 'HEVC (H.265)', 0x02: 'MPEG-2' }, A = { 0x0f: 'AAC', 0x11: 'AAC', 0x03: 'MP3', 0x04: 'MP3', 0x81: 'AC-3 (Dolby)', 0x87: 'E-AC-3 (Dolby)' };
+    t.forEach(x => { if (V[x]) r.video.push(V[x]); if (A[x]) r.audio.push(A[x]); });
+    r.remux = r.video.length ? r.video.every(v => v === 'H.264') : true;
+    r.aacOnly = r.audio.every(a => a === 'AAC');
+    return r;
+  }
+  if (head.length > 8 && ascii(head.subarray(4, 8)) === 'ftyp') r.container = 'mp4';
+  else if (head.length > 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) r.container = /webm/.test(ascii(head.subarray(0, 64))) ? 'webm' : 'mkv';
+  else if (/^#EXTM3U/.test(h)) r.container = 'm3u8';
+  else if (/^(<|\s*<)/.test(h)) r.container = 'html';
+  if (r.container === 'mp4' || r.container === 'mkv') {
+    const t = ascii(head) + ascii(tail);
+    if (/avcC/.test(t)) r.video.push('H.264');
+    if (/hvcC/.test(t)) r.video.push('HEVC (H.265)');
+    if (/av1C/.test(t)) r.video.push('AV1');
+    if (/vpcC/.test(t)) r.video.push('VP9');
+    if (/V_MPEG4\/ISO\/AVC/.test(t)) r.video.push('H.264');
+    if (/V_MPEGH\/ISO\/HEVC/.test(t)) r.video.push('HEVC (H.265)');
+    if (/A_AAC/.test(t)) r.audio.push('AAC');
+    if (/A_AC3/.test(t)) r.audio.push('AC-3 (Dolby)');
+    if (/mp4a/.test(t)) r.audio.push('AAC');
+    if (/dac3/.test(t)) r.audio.push('AC-3 (Dolby)');
+    if (/dec3/.test(t)) r.audio.push('E-AC-3 (Dolby)');
+  }
+  return r;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { nextOffset, mergeVideoRecord, mergeWord, validBackup, tokenizeDe, parseWordInfo, nextReview, intervalLabel, isDue, mergeFragments, pieceRanges, splitCue, fixCues, normalizeCues, parseTimeStr, parseSubtitleFile, parsePasted, youtubeId, parseTranslation, findCueIndex, usageCost, fmtDur, fmtHMS, fmtMoney };
+  module.exports = { nextOffset, mergeVideoRecord, mergeWord, validBackup, tokenizeDe, parseWordInfo, nextReview, intervalLabel, isDue, mergeFragments, pieceRanges, splitCue, fixCues, normalizeCues, parseTimeStr, parseSubtitleFile, parsePasted, youtubeId, parseTranslation, findCueIndex, usageCost, fmtDur, fmtHMS, fmtMoney, sniffBytes, tsStreamTypes };
 }
 
 if (typeof window !== 'undefined') (function () {
@@ -586,6 +649,79 @@ if (typeof window !== 'undefined') (function () {
     });
   }
 
+  /* ---- Dosyayı tanı, MPEG-TS ise tarayıcının açabileceği MP4'e çevir ---- */
+  async function sniffFile(file) {
+    const N = 1 << 20;
+    const head = new Uint8Array(await file.slice(0, N).arrayBuffer());
+    const tail = file.size > 2 * N ? new Uint8Array(await file.slice(file.size - N).arrayBuffer()) : new Uint8Array(0);
+    return sniffBytes(head, tail);
+  }
+  function describeSniff(sn) {
+    const kinds = { mp4: 'MP4', ts: 'MPEG-TS (video parçaları; mp4 değil)', webm: 'WebM', mkv: 'MKV', m3u8: 'M3U8 liste dosyası (video değil, sadece adres listesi)', html: 'Web sayfası (video değil)', unknown: 'tanınmadı' };
+    let t = 'Dosyanın gerçek türü: ' + (kinds[sn.container] || sn.container) + '.';
+    if (sn.video.length) t += ' Video: ' + sn.video.join(', ') + '.';
+    if (sn.audio.length) t += ' Ses: ' + sn.audio.join(', ') + '.';
+    return t;
+  }
+  function loadMux() {
+    if (window.muxjs && window.muxjs.Transmuxer) return Promise.resolve();
+    return new Promise((ok, no) => {
+      const sc = document.createElement('script');
+      sc.src = 'mux-mp4.min.js';
+      sc.onload = ok; sc.onerror = () => no(new Error('Dönüştürücü yüklenemedi (internet yoksa bir kez internetle açıp tekrar dene).'));
+      document.head.appendChild(sc);
+    });
+  }
+  /* TS → parçalı MP4. Dosyayı 4 MB'lık parçalarla okur, belleği şişirmez. */
+  async function tsToMp4(file, sn) {
+    await loadMux();
+    let cancelled = false, shown = 0;
+    openSheet(`<h2>Video hazırlanıyor</h2>
+      <p class="meta">Bu dosya MPEG-TS biçiminde. Tarayıcının açabilmesi için MP4'e çevriliyor. Dosya büyükse birkaç dakika sürebilir, sayfayı kapatma.</p>
+      <p id="cvTxt" class="state">%0</p>
+      <div class="row"><button id="cvNo" class="ghost">Vazgeç</button></div>`, b => { b.querySelector('#cvNo').onclick = () => { cancelled = true; }; }, false);
+    const txt = pct => { const el = document.getElementById('cvTxt'); if (el) el.textContent = '%' + pct; };
+    const tx = new window.muxjs.Transmuxer({ keepOriginalTimestamps: false });
+    const blobs = []; let parts = [], partBytes = 0, sentInit = false, gotVideo = false;
+    const put = u8 => { parts.push(u8); partBytes += u8.length; if (partBytes > 32 << 20) { blobs.push(new Blob(parts)); parts = []; partBytes = 0; } };
+    tx.on('data', seg => {
+      if (seg.type === 'video' || seg.type === 'combined') gotVideo = true;
+      if (!sentInit) { put(new Uint8Array(seg.initSegment)); sentInit = true; }
+      put(new Uint8Array(seg.data));
+    });
+    const CH = 4 << 20;
+    for (let o = 0; o < file.size; o += CH) {
+      if (cancelled) { closeSheet(); const e = new Error('iptal'); e.cancelled = true; throw e; }
+      tx.push(new Uint8Array(await file.slice(o, Math.min(file.size, o + CH)).arrayBuffer()));
+      const pct = Math.min(99, Math.floor(100 * (o + CH) / file.size));
+      if (pct !== shown) { shown = pct; txt(pct); }
+      await new Promise(r => setTimeout(r, 0));
+    }
+    tx.flush();
+    if (partBytes) blobs.push(new Blob(parts));
+    closeSheet();
+    if (!sentInit || !gotVideo) throw new Error('Dosyada dönüştürülebilir H.264 video bulunamadı.');
+    const base = file.name.replace(/\.[^.\\/]+$/, '');
+    return new File(blobs, base + '.mp4', { type: 'video/mp4', lastModified: file.lastModified });
+  }
+  function showOpenError(file, sn, why) {
+    const mb = (file.size / 1048576).toFixed(1).replace('.', ',');
+    let adv = 'Videoyu H.264 (avc) MP4 olarak indirmeyi dene.';
+    if (sn && sn.video.some(v => /HEVC/.test(v))) adv = 'Bu videonun görüntüsü HEVC (H.265). Bu bilgisayarın tarayıcısı HEVC açamıyor (iPhone açar). İndirirken H.264 / AVC yazan sürümü seç ya da HandBrake ile H.264\'e çevir.';
+    else if (sn && sn.container === 'm3u8') adv = 'Bu bir liste dosyası, video değil. İndirme uzantısında videonun kendisini indir.';
+    else if (sn && sn.container === 'html') adv = 'İndirilen şey bir web sayfası, video değil. Linki ya da indirme seçeneğini kontrol et.';
+    else if (sn && sn.container === 'mkv') adv = 'MKV dosyaları çoğu tarayıcıda açılmaz. HandBrake ile H.264 MP4\'e çevir.';
+    else if (sn && sn.container === 'mp4' && sn.audio.some(a => /Dolby/.test(a)) && !sn.audio.includes('AAC')) adv = 'Videonun sesi Dolby biçiminde ve tarayıcı açamıyor. HandBrake ile sesi AAC yaparak çevir.';
+    else if (file.size < 5e6 && !(sn && (sn.video.length || sn.audio.length))) adv = 'Dosya çok küçük, indirme yarım kalmış olabilir.';
+    openSheet(`<h2>Video açılamadı</h2>
+      <p class="meta">${esc(why || 'Tarayıcı bu dosyayı video olarak açamadı.')}</p>
+      <p class="fname">${esc(file.name)}</p>
+      <p class="meta">Boyut: ${mb} MB · Tür: ${esc(file.type || 'bilinmiyor')}</p>
+      <p class="meta">${esc(sn ? describeSniff(sn) : '')}</p>
+      <p class="meta">${esc(adv)}</p>
+      <div class="row"><button id="vNo" class="primary">Tamam</button></div>`, b => { b.querySelector('#vNo').onclick = closeSheet; });
+  }
+
   /* Videonun süresini okur. Sonuç: {d: süre (saniye) ya da NaN, why: neden açılamadığı} */
   function probeDuration(file) {
     return new Promise(res => {
@@ -594,7 +730,10 @@ if (typeof window !== 'undefined') (function () {
       const fin = (d, why) => { if (done) return; done = true; URL.revokeObjectURL(u); res({ d, why: why || '' }); };
       v.preload = 'metadata'; v.muted = true;
       v.onloadedmetadata = () => {
-        if (isFinite(v.duration) && v.duration > 0) return fin(v.duration);
+        if (isFinite(v.duration) && v.duration > 0) {
+          if (v.videoWidth === 0) return fin(NaN, 'Dosyanın sesi okunuyor ama görüntüsü açılamıyor. Görüntü biçimi (büyük ihtimalle HEVC) bu tarayıcıda desteklenmiyor.');
+          return fin(v.duration);
+        }
         /* bazı parçalı mp4 / HLS'ten birleştirilmiş dosyalarda süre başta bilinmez: sona sarınca ortaya çıkar */
         if (v.videoWidth > 0 && !seeking) {
           seeking = true;
@@ -623,7 +762,15 @@ if (typeof window !== 'undefined') (function () {
     return (j.cues || []).map(c => ({ s: c.s, e: c.e, text: c.text }));
   }
 
-  async function onFilePicked(file) {
+  async function onFilePicked(picked) {
+    let file = picked, sn = null;
+    try { sn = await sniffFile(picked); } catch (_) {}
+    if (sn && sn.container === 'ts') {
+      if (!sn.remux) return showOpenError(picked, sn, 'Bu videonun biçimi uygulamada dönüştürülemiyor.');
+      try { file = await tsToMp4(picked, sn); }
+      catch (e) { if (e.cancelled) return; return showOpenError(picked, sn, e.message || 'Dönüştürme başarısız oldu.'); }
+      if (!sn.aacOnly) toast('Bu videonun sesi AAC değil, ses olmadan eklendi.');
+    }
     const id = idOf(file);
     const existing = await DB.get(id).catch(() => null) || videos.find(v => v.name === file.name && v.size === file.size);
     if (existing) {
@@ -635,16 +782,7 @@ if (typeof window !== 'undefined') (function () {
       toast('Bu video zaten ekli.'); return openPlayer(existing.id);
     }
     const probe = await probeDuration(file), dur = probe.d;
-    if (!isFinite(dur) || dur <= 0) {
-      const mb = (file.size / 1048576).toFixed(1).replace('.', ',');
-      openSheet(`<h2>Video açılamadı</h2>
-        <p class="meta">${esc(probe.why || 'Tarayıcı bu dosyayı video olarak açamadı.')}</p>
-        <p class="fname">${esc(file.name)}</p>
-        <p class="meta">Boyut: ${mb} MB · Tür: ${esc(file.type || 'bilinmiyor')}</p>
-        <p class="meta">Çözüm: videoyu H.264 (avc) MP4 olarak indir. HEVC/H.265, .mkv ya da .ts dosyaları açılmayabilir. Dosya çok küçükse indirme yarım kalmıştır.</p>
-        <div class="row"><button id="vNo" class="primary">Tamam</button></div>`, b => { b.querySelector('#vNo').onclick = closeSheet; });
-      return;
-    }
+    if (!isFinite(dur) || dur <= 0) { showOpenError(file, sn, probe.why); return; }
     openSheet(`
       <h2>Altyazıyı ekle</h2>
       <p class="fname">${esc(file.name)}</p>
