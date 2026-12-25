@@ -243,6 +243,7 @@ function mergeVideoRecord(ex, inc) {
     out.cues = ex.cues.map((c, i) => (!c.tr && inc.cues[i].tr) ? Object.assign({}, c, { tr: inc.cues[i].tr }) : c);
   }
   out.fav = Object.assign({}, inc.fav || {}, ex.fav || {});
+  if (!out.driveId && inc.driveId) { out.driveId = inc.driveId; out.mime = out.mime || inc.mime; }
   return out;
 }
 function mergeWord(a, b) { return (b.reps || 0) > (a.reps || 0) ? b : a; }
@@ -314,8 +315,147 @@ function sniffBytes(head, tail) {
   return r;
 }
 
+/* ---------- Parçalı MP4 (moof) → standart MP4 ----------
+   iPhone, moof'lu dosyaları güvenilir açmıyor. Görüntü/ses verisine dokunmadan yalnızca dizin (moov) yeniden yazılır. */
+const mp4u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+const mp4type = (b, o) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+function mp4boxes(b, from, to) {
+  const out = [];
+  for (let o = from; o + 8 <= to;) {
+    let size = mp4u32(b, o), hdr = 8;
+    if (size === 1) { size = mp4u32(b, o + 8) * 4294967296 + mp4u32(b, o + 12); hdr = 16; }
+    if (size === 0) size = to - o;
+    if (size < hdr || o + size > to) break;
+    out.push({ type: mp4type(b, o + 4), start: o, body: o + hdr, end: o + size });
+    o += size;
+  }
+  return out;
+}
+function mp4box(type, ...parts) {
+  const n = parts.reduce((a, p) => a + p.length, 8), out = new Uint8Array(n);
+  new DataView(out.buffer).setUint32(0, n);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let o = 8; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function mp4nums(arr) { const out = new Uint8Array(arr.length * 4), d = new DataView(out.buffer); arr.forEach((x, i) => (x < 0 ? d.setInt32(i * 4, x) : d.setUint32(i * 4, x))); return out; }
+async function mp4top(blob) {
+  const list = [];
+  for (let o = 0; o + 8 <= blob.size;) {
+    const h = new Uint8Array(await blob.slice(o, o + 16).arrayBuffer());
+    let size = mp4u32(h, 0), hdr = 8;
+    if (size === 1) { size = mp4u32(h, 8) * 4294967296 + mp4u32(h, 12); hdr = 16; }
+    if (size === 0) size = blob.size - o;
+    if (size < hdr) break;
+    list.push({ type: mp4type(h, 4), start: o, hdr, end: Math.min(blob.size, o + size) });
+    if (list.length === 1 && list[0].type !== 'ftyp') break;
+    o += size;
+  }
+  return list;
+}
+/* Parçalı değilse null döner; parçalıysa yeni Blob döner. */
+async function defragMp4(blob) {
+  const top = await mp4top(blob);
+  if (!top.length || top[0].type !== 'ftyp') return null;
+  const mv = top.find(x => x.type === 'moov'), moofs = top.filter(x => x.type === 'moof');
+  if (!mv || !moofs.length) return null;
+  const read = async x => new Uint8Array(await blob.slice(x.start, x.end).arrayBuffer());
+  const M = await read(mv), kids = (b, x) => mp4boxes(b, x.body, x.end), get = (l, t) => l.find(x => x.type === t);
+  const root = kids(M, { body: mv.hdr, end: M.length });
+  const mvhd = get(root, 'mvhd'), tracks = new Map(), trex = {};
+  const mvex = get(root, 'mvex');
+  if (mvex) kids(M, mvex).filter(x => x.type === 'trex').forEach(x => { const p = x.body; trex[mp4u32(M, p + 4)] = { dur: mp4u32(M, p + 12), size: mp4u32(M, p + 16), flags: mp4u32(M, p + 20) }; });
+  for (const tk of root.filter(x => x.type === 'trak')) {
+    const k = kids(M, tk), tkhd = get(k, 'tkhd'), mdia = kids(M, get(k, 'mdia')), mdhd = get(mdia, 'mdhd'), hdlr = get(mdia, 'hdlr');
+    const minf = kids(M, get(mdia, 'minf')), stsd = get(kids(M, get(minf, 'stbl')), 'stsd');
+    const id = mp4u32(M, tkhd.body + (M[tkhd.body] === 1 ? 20 : 12));
+    const scale = mp4u32(M, mdhd.body + (M[mdhd.body] === 1 ? 20 : 12));
+    const raw = x => M.slice(x.start, x.end);
+    tracks.set(id, { id, scale, kind: mp4type(M, hdlr.body + 8), tkhd: raw(tkhd), mdhd: raw(mdhd), hdlr: raw(hdlr), minfRest: minf.filter(x => x.type !== 'stbl').map(raw), stsd: raw(stsd),
+      off: [], size: [], dur: [], cts: [], sync: [], start: -1, t: 0 });
+  }
+  for (const mf of moofs) {
+    const b = await read(mf); let prevEnd = mf.start;
+    for (const tf of mp4boxes(b, mf.hdr, b.length).filter(x => x.type === 'traf')) {
+      const k = kids(b, tf), h = get(k, 'tfhd'), fl = mp4u32(b, h.body) & 0xffffff, id = mp4u32(b, h.body + 4), T = tracks.get(id);
+      if (!T) continue;
+      const d = Object.assign({ dur: 0, size: 0, flags: 0 }, trex[id]); let p = h.body + 8, base = (fl & 0x20000) ? mf.start : prevEnd;
+      if (fl & 1) { base = mp4u32(b, p) * 4294967296 + mp4u32(b, p + 4); p += 8; }
+      if (fl & 2) p += 4;
+      if (fl & 8) { d.dur = mp4u32(b, p); p += 4; }
+      if (fl & 16) { d.size = mp4u32(b, p); p += 4; }
+      if (fl & 32) { d.flags = mp4u32(b, p); p += 4; }
+      const td = get(k, 'tfdt');
+      if (td) {
+        const t = b[td.body] === 1 ? mp4u32(b, td.body + 4) * 4294967296 + mp4u32(b, td.body + 8) : mp4u32(b, td.body + 4);
+        if (T.start < 0) { T.start = t; T.t = t; }
+        else if (t > T.t && T.dur.length) { T.dur[T.dur.length - 1] += t - T.t; T.t = t; } /* parçalar arası boşluk */
+      } else if (T.start < 0) T.start = 0;
+      let at = base;
+      for (const tr of k.filter(x => x.type === 'trun')) {
+        const tfl = mp4u32(b, tr.body) & 0xffffff, ver = b[tr.body], n = mp4u32(b, tr.body + 4); let q = tr.body + 8, first = -1;
+        if (tfl & 1) { at = base + (mp4u32(b, q) | 0); q += 4; }
+        if (tfl & 4) { first = mp4u32(b, q); q += 4; }
+        for (let i = 0; i < n; i++) {
+          let dur = d.dur, size = d.size, flags = d.flags, cts = 0;
+          if (tfl & 0x100) { dur = mp4u32(b, q); q += 4; }
+          if (tfl & 0x200) { size = mp4u32(b, q); q += 4; }
+          if (tfl & 0x400) { flags = mp4u32(b, q); q += 4; } else if (i === 0 && first >= 0) flags = first;
+          if (tfl & 0x800) { cts = ver ? (mp4u32(b, q) | 0) : mp4u32(b, q); q += 4; }
+          if (at + size > blob.size) throw new Error('Video dosyası yarım kalmış.');
+          T.off.push(at); T.size.push(size); T.dur.push(dur); T.cts.push(cts); T.sync.push(!(flags & 0x10000));
+          at += size; T.t += dur;
+        }
+      }
+      prevEnd = at;
+    }
+  }
+  const use = [...tracks.values()].filter(T => T.off.length);
+  if (!use.length) return null;
+  /* yaklaşık 1 saniyelik öbekler; görüntü ve ses sırayla dizilir */
+  const chunks = [];
+  for (const T of use) {
+    let t = T.start, c = null; T.chunks = [];
+    T.off.forEach((o, i) => {
+      if (!c || o !== c.src + c.len || t - c.t0 >= T.scale) { c = { T, src: o, len: 0, n: 0, t0: t, sec: t / T.scale }; T.chunks.push(c); chunks.push(c); }
+      c.len += T.size[i]; c.n++; t += T.dur[i];
+    });
+  }
+  chunks.sort((a, b) => a.sec - b.sec || (a.T.kind === 'vide' ? -1 : 1));
+  const total = chunks.reduce((a, c) => a + c.len, 0);
+  if (total > 4200000000) throw new Error('Video 4 GB\'tan büyük.');
+  const MS = mp4u32(M, mvhd.body + (M[mvhd.body] === 1 ? 20 : 12)) || 1000;
+  const setDur = (box, v1, v0, val) => { const d = new DataView(box.buffer, box.byteOffset); if (box[8] === 1) { d.setUint32(8 + v1, 0); d.setUint32(8 + v1 + 4, val); } else d.setUint32(8 + v0, val); return box; };
+  const rle = a => { const out = []; for (const x of a) { if (out.length && out[out.length - 1] === x) out[out.length - 2]++; else out.push(1, x); } return out; };
+  const buildMoov = () => {
+    let movie = 0;
+    const traks = use.map(T => {
+      const media = T.dur.reduce((a, x) => a + x, 0), lead = Math.round(T.start / T.scale * MS), len = Math.round(media / T.scale * MS);
+      movie = Math.max(movie, lead + len);
+      const stts = rle(T.dur), neg = T.cts.some(x => x < 0), stsc = [];
+      T.chunks.forEach((c, i) => { if (!stsc.length || stsc[stsc.length - 2] !== c.n) stsc.push(i + 1, c.n, 1); });
+      const stbl = [T.stsd, mp4box('stts', mp4nums([0, stts.length / 2, ...stts]))];
+      if (T.cts.some(x => x !== 0)) { const r = rle(T.cts); stbl.push(mp4box('ctts', mp4nums([neg ? 0x1000000 : 0, r.length / 2]), mp4nums(r))); }
+      if (T.kind === 'vide' && T.sync.some(x => !x)) { const s = []; T.sync.forEach((x, i) => { if (x) s.push(i + 1); }); if (s.length) stbl.push(mp4box('stss', mp4nums([0, s.length]), mp4nums(s))); }
+      stbl.push(mp4box('stsc', mp4nums([0, stsc.length / 3, ...stsc])), mp4box('stsz', mp4nums([0, 0, T.size.length]), mp4nums(T.size)), mp4box('stco', mp4nums([0, T.chunks.length]), mp4nums(T.chunks.map(c => c.dst || 0))));
+      const tkhd = setDur(T.tkhd, 28, 20, lead + len); tkhd[11] = 3;
+      const parts = [tkhd];
+      if (lead > 0) parts.push(mp4box('edts', mp4box('elst', mp4nums([0, 2, lead, -1, 0x10000, len, 0, 0x10000]))));
+      parts.push(mp4box('mdia', setDur(T.mdhd, 24, 16, media), T.hdlr, mp4box('minf', ...T.minfRest, mp4box('stbl', ...stbl))));
+      return mp4box('trak', ...parts);
+    });
+    return mp4box('moov', setDur(M.slice(mvhd.start, mvhd.end), 24, 16, movie), ...traks);
+  };
+  const enc = s => Uint8Array.from(s, c => c.charCodeAt(0));
+  const ftyp = mp4box('ftyp', enc('isom'), mp4nums([512]), enc('isomiso2avc1mp41'));
+  let at = ftyp.length + buildMoov().length + 8;
+  for (const c of chunks) { c.dst = at; at += c.len; }
+  const head = new Uint8Array(8); new DataView(head.buffer).setUint32(0, total + 8); head.set(enc('mdat'), 4);
+  return new Blob([ftyp, buildMoov(), head, ...chunks.map(c => blob.slice(c.src, c.src + c.len))], { type: 'video/mp4' });
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { nextOffset, mergeVideoRecord, mergeWord, validBackup, tokenizeDe, parseWordInfo, nextReview, intervalLabel, isDue, mergeFragments, pieceRanges, splitCue, fixCues, normalizeCues, parseTimeStr, parseSubtitleFile, parsePasted, youtubeId, parseTranslation, findCueIndex, usageCost, fmtDur, fmtHMS, fmtMoney, sniffBytes, tsStreamTypes };
+  module.exports = { nextOffset, mergeVideoRecord, mergeWord, validBackup, tokenizeDe, parseWordInfo, nextReview, intervalLabel, isDue, mergeFragments, pieceRanges, splitCue, fixCues, normalizeCues, parseTimeStr, parseSubtitleFile, parsePasted, youtubeId, parseTranslation, findCueIndex, usageCost, fmtDur, fmtHMS, fmtMoney, sniffBytes, tsStreamTypes, defragMp4 };
 }
 
 if (typeof window !== 'undefined') (function () {
@@ -771,8 +911,13 @@ if (typeof window !== 'undefined') (function () {
       catch (e) { if (e.cancelled) return; return showOpenError(picked, sn, e.message || 'Dönüştürme başarısız oldu.'); }
       if (!sn.aacOnly) toast('Bu videonun sesi AAC değil, ses olmadan eklendi.');
     }
+    const before = file; /* v13'te parçalı kaydedilen aynı videoyu da tanı */
+    if (sn && (sn.container === 'ts' || sn.container === 'mp4')) {
+      try { const std = await defragMp4(file); if (std) file = new File([std], file.name, { type: 'video/mp4', lastModified: file.lastModified }); }
+      catch (e) { console.warn('standart mp4 yapılamadı', e); }
+    }
     const id = idOf(file);
-    const existing = await DB.get(id).catch(() => null) || videos.find(v => v.name === file.name && v.size === file.size);
+    const existing = await DB.get(id).catch(() => null) || videos.find(v => v.name === file.name && (v.size === file.size || v.size === before.size));
     if (existing) {
       if (!existing.hasFile) {
         try { await DB.putFile(existing.id, file); existing.hasFile = true; await DB.put(existing); await refresh(); toast('Video eklendi, altyazı hazırdı.'); }
@@ -823,9 +968,16 @@ if (typeof window !== 'undefined') (function () {
     });
   }
 
+  /* Eski sürümün kaydettiği parçalı MP4'ü standart MP4'e çevirip yerine yazar (iPhone için gerekli). */
+  async function standardize(id, blob) {
+    let std = null;
+    try { std = await defragMp4(blob); } catch (e) { console.warn('standart mp4 yapılamadı', e); }
+    if (!std) return blob;
+    try { await DB.putFile(id, std); return (await DB.getFile(id)) || std; } catch (_) { return std; }
+  }
   async function getBlob(rec) {
     const blob = await DB.getFile(rec.id).catch(() => null);
-    if (blob) return blob;
+    if (blob) return standardize(rec.id, blob);
     const f = await askFile('"' + rec.name + '" bu cihazda kayıtlı değil. Aynı videoyu bir kez seç, bir daha sorulmaz.');
     if (!f) return null;
     try { await DB.putFile(rec.id, f); rec.hasFile = true; await DB.put(rec); }
@@ -1030,7 +1182,13 @@ if (typeof window !== 'undefined') (function () {
     v.addEventListener('timeupdate', () => { if (P.pip) renderSubs(false); });
     v.addEventListener('seeked', () => { renderSubs(true); tick(); });
     v.addEventListener('ended', () => { $('bPlay').classList.remove('playing'); });
-    v.addEventListener('error', () => toast('Video oynatılamadı. Safari bu biçimi açamıyor olabilir.'));
+    v.addEventListener('error', async () => {
+      const rec = P.rec, code = v.error && v.error.code; if (!rec || !v.getAttribute('src')) return;
+      const blob = await DB.getFile(rec.id).catch(() => null);
+      if (!blob) { toast('Video oynatılamadı.'); return; }
+      let sn = null; try { sn = await sniffFile(blob); } catch (_) { /* okunamadı */ }
+      showOpenError({ name: rec.name, size: blob.size, type: blob.type }, sn, 'Kayıtlı video oynatılamadı (hata kodu ' + (code || '?') + ').');
+    });
     $('vwrap').addEventListener('click', () => { if ($('playerView').classList.contains('ui') && !v.paused) $('playerView').classList.remove('ui'); else showUI(); });
     $('bPlay').onclick = () => { v.paused ? v.play() : v.pause(); };
     $('bPrev').onclick = () => { seekCue(-1); showUI(); };
@@ -1527,8 +1685,8 @@ if (typeof window !== 'undefined') (function () {
       }
       await refresh(); await loadWords();
       for (const rec of videos) {
-        const f = files.find(x => x.name !== GMETA && x.name === rec.name && Number(x.size) === rec.size);
-        if (f && (rec.driveId !== f.id || !rec.mime)) await patchRec(rec.id, c => { c.driveId = f.id; c.mime = f.mimeType || c.mime; });
+        const f = (rec.driveId && files.find(x => x.id === rec.driveId)) || files.find(x => x.name !== GMETA && x.name === rec.name && Number(x.size) === rec.size);
+        if (f && (rec.driveId !== f.id || !rec.mime || (Number(f.size) && Number(f.size) !== rec.size))) await patchRec(rec.id, c => { c.driveId = f.id; c.mime = f.mimeType || c.mime; c.size = Number(f.size) || c.size; });
       }
       await refresh();
       const ups = videos.filter(r => r.hasFile && !r.driveId);
@@ -1540,7 +1698,7 @@ if (typeof window !== 'undefined') (function () {
           jobs.set(rec.id, { ctl, text: 'Drive\'a yükleniyor… %0', frac: 0 }); renderList();
           try {
             const id = await gUpload(token, folderId, rec, file, f => { const j = jobs.get(rec.id); if (j) { j.frac = f; j.text = 'Drive\'a yükleniyor… %' + Math.round(f * 100); renderList(); } }, ctl.signal);
-            await patchRec(rec.id, c => { c.driveId = id; c.mime = file.type || 'video/mp4'; }); rep.uploaded++;
+            await patchRec(rec.id, c => { c.driveId = id; c.mime = file.type || 'video/mp4'; c.size = file.size; }); rep.uploaded++;
           } catch (e) { rep.failed = e.name === 'AbortError' ? 'Yükleme durduruldu.' : 'Yükleme yarıda kaldı: ' + explain(e); break; }
           finally { jobs.delete(rec.id); renderList(); }
         }
@@ -1594,7 +1752,8 @@ if (typeof window !== 'undefined') (function () {
     try {
       const blob = await gDownload(token, rec.driveId, rec.size, rec.mime, f => { const j = jobs.get(rec.id); if (j) { j.frac = f; j.text = 'Drive\'dan indiriliyor… %' + Math.round(f * 100); renderList(); } }, ctl.signal);
       if (blob.size !== rec.size) throw new Error('Dosya eksik indi (' + blob.size + ' / ' + rec.size + ' bayt). Tekrar dene.');
-      await DB.putFile(rec.id, blob);
+      let store = blob; try { store = (await defragMp4(blob)) || blob; } catch (_) { /* olduğu gibi sakla */ }
+      await DB.putFile(rec.id, store);
       await patchRec(rec.id, c => { c.hasFile = true; });
       ok = true; toast('Video bu cihaza indirildi.');
     } catch (e) { if (e.name !== 'AbortError') toast('İndirilemedi: ' + explain(e)); }
